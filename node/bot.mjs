@@ -1,104 +1,162 @@
-// Haipi Steady Momentum — live bot for make.fun predicted-stocks-week-01.
-// Objective: maximize MPPM(gamma=10) = steady return, low variance, no ruin.
-// Diversified large-cap/ETF basket, momentum filter (price vs 5-day mean from
-// Yahoo intraday closes), capped sizing, per-position stop, daily loss brake.
-// Long only, cash-funded. Every race order tagged mf1.<commit8>.<n>.
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+// Haipi Steady Momentum, second build.
+// Goal: a calm equity curve. The score punishes variance hard, so this bot
+// prefers being partly in cash over chasing every uptick.
+// Design: six liquid names, target weights summing to 75 percent of equity,
+// a trend gate per name, a per-position stop, and a daily loss brake that
+// flattens everything. Long only, no leverage, market orders, day validity.
+// Every order carries the race tag mf1.<commit8>.<sequence>.
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
-const BASE = (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/+$/, '');
-const KEY = process.env.CT_API_KEY;
-const COMMIT8 = (process.env.RACE_COMMIT8 || '').toLowerCase();
-if (!KEY) throw new Error('CT_API_KEY missing');
-if (!/^[0-9a-f]{8}$/.test(COMMIT8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
+const API_ROOT = (process.env.CT_API_URL || process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/$/, '');
+const SECRET = process.env.CT_API_KEY || '';
+const TAG = String(process.env.RACE_COMMIT8 || '').toLowerCase();
+if (!SECRET) throw new Error('CT_API_KEY is required');
+if (!/^[0-9a-f]{8}$/.test(TAG)) throw new Error('RACE_COMMIT8 must be eight hex digits');
 
-const BASKET = [
-  { symbol: 'SPY', weight: 0.22 },
-  { symbol: 'QQQ', weight: 0.18 },
-  { symbol: 'MSFT', weight: 0.10 },
-  { symbol: 'AAPL', weight: 0.10 },
-  { symbol: 'NVDA', weight: 0.08 },
-  { symbol: 'AMZN', weight: 0.07 },
-];
-const STOP_LOSS = -0.03;
-const DAY_BRAKE = -0.02;
-const STATE_FILE = new URL('./bot-state.json', import.meta.url).pathname;
+const TARGETS = new Map([
+  ['SPY', 0.22],
+  ['QQQ', 0.18],
+  ['MSFT', 0.1],
+  ['AAPL', 0.1],
+  ['NVDA', 0.08],
+  ['AMZN', 0.07],
+]);
+const POSITION_STOP = 0.97; // exit a name that falls 3 percent under entry
+const DAILY_BRAKE = 0.98; // flatten when the day is down 2 percent
+const DEADBAND = 0.008; // ignore rebalances smaller than 0.8 percent of equity
+const TRAILING_EXIT = 0.96; // also leave a name 4 percent under its best print
+const STATE_PATH = new URL('./bot-state.json', import.meta.url).pathname;
 
-let state = { seq: 0, dayStartEquity: null, dayKey: null, entries: {} };
-if (existsSync(STATE_FILE)) { try { state = { ...state, ...JSON.parse(readFileSync(STATE_FILE, 'utf8')) }; } catch {} }
-const save = () => writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+const memory = loadMemory();
+function loadMemory() {
+  const blank = { counter: 0, sessionDay: '', sessionEquity: 0, entryPrice: {}, peakPrice: {} };
+  if (!existsSync(STATE_PATH)) return blank;
+  try {
+    return { ...blank, ...JSON.parse(readFileSync(STATE_PATH, 'utf8')) };
+  } catch {
+    return blank;
+  }
+}
+function persist() {
+  writeFileSync(STATE_PATH, JSON.stringify(memory, null, 2));
+}
+function stamp() {
+  return new Date().toISOString();
+}
 
-async function api(path, init = {}) {
-  const res = await fetch(BASE + path, {
-    ...init,
-    headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${KEY}`, ...(init.headers || {}) },
+async function callApi(route, options = {}) {
+  const response = await fetch(API_ROOT + route, {
+    method: options.method || 'GET',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      authorization: 'Bearer ' + SECRET,
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined,
   });
-  const body = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 300)}`);
-  return JSON.parse(body);
+  const text = await response.text();
+  if (!response.ok) throw new Error(route + ' -> HTTP ' + response.status + ' ' + text.slice(0, 240));
+  return text ? JSON.parse(text) : {};
 }
 
-async function yahoo(symbol) {
-  const res = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?interval=30m&range=5d`, { headers: { 'user-agent': 'Mozilla/5.0' } });
-  if (!res.ok) throw new Error(`yahoo ${symbol} HTTP ${res.status}`);
-  const r = (await res.json()).chart.result[0];
-  return { price: r.meta.regularMarketPrice, closes: r.indicators.quote[0].close.filter(Number.isFinite) };
+async function quote(symbol) {
+  const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + symbol + '?interval=30m&range=5d';
+  const response = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0' } });
+  if (!response.ok) throw new Error('quote ' + symbol + ' HTTP ' + response.status);
+  const chart = (await response.json()).chart.result[0];
+  const closes = chart.indicators.quote[0].close.filter((v) => typeof v === 'number' && v > 0);
+  return { last: chart.meta.regularMarketPrice, closes };
 }
 
-function momentumOk(closes) {
-  if (closes.length < 10) return true;
-  const tail = closes.slice(-26);
-  const mean = tail.reduce((a, b) => a + b, 0) / tail.length;
-  return closes[closes.length - 1] >= mean * 0.995;
+function trendAllows(closes) {
+  if (closes.length < 12) return true;
+  const window = closes.slice(-26);
+  const average = window.reduce((sum, v) => sum + v, 0) / window.length;
+  const latest = closes[closes.length - 1];
+  return latest >= average * 0.995;
 }
 
-async function order(req) {
-  state.seq += 1;
-  const client_order_id = `mf1.${COMMIT8}.${state.seq}`;
-  const accepted = await api('/v1/orders', { method: 'POST', body: JSON.stringify({ client_order_id, asset_class: 'stock', time_in_force: 'day', type: 'market', ...req }) });
-  save();
-  console.log(new Date().toISOString(), req.side, req.symbol, req.notional || req.qty, client_order_id, accepted.order?.status || 'accepted');
-  return accepted;
+async function placeOrder(fields) {
+  memory.counter += 1;
+  const clientOrderId = 'mf1.' + TAG + '.' + memory.counter;
+  const payload = {
+    client_order_id: clientOrderId,
+    asset_class: 'stock',
+    type: 'market',
+    time_in_force: 'day',
+    ...fields,
+  };
+  const result = await callApi('/v1/orders', { method: 'POST', body: payload });
+  persist();
+  console.log(stamp(), fields.side, fields.symbol, fields.notional || fields.qty, clientOrderId, result.order?.status || 'sent');
+  return result;
 }
 
-async function step() {
-  const account = await api('/v1/account');
+async function heldQuantities() {
+  const listing = await callApi('/v1/positions');
+  const held = new Map();
+  for (const row of listing.items || []) held.set(String(row.symbol), Number(row.qty || 0));
+  return held;
+}
+
+async function runCycle() {
+  const account = await callApi('/v1/account');
   const equity = Number(account.equity ?? account.cash ?? 0);
-  const today = new Date().toISOString().slice(0, 10);
-  if (state.dayKey !== today) { state.dayKey = today; state.dayStartEquity = equity; }
-  const posList = await api('/v1/positions');
-  const positions = new Map((posList.items || []).map((p) => [String(p.symbol), { qty: Number(p.qty || 0) }]));
-  console.log(new Date().toISOString(), 'equity', equity);
-  const brake = state.dayStartEquity && equity < state.dayStartEquity * (1 + DAY_BRAKE);
+  if (!(equity > 0)) throw new Error('account equity unavailable');
+  const today = stamp().slice(0, 10);
+  if (memory.sessionDay !== today) {
+    memory.sessionDay = today;
+    memory.sessionEquity = equity;
+    persist();
+  }
+  const braking = memory.sessionEquity > 0 && equity < memory.sessionEquity * DAILY_BRAKE;
+  const held = await heldQuantities();
+  console.log(stamp(), 'equity', equity.toFixed(2), braking ? 'BRAKE' : 'normal');
 
-  for (const { symbol, weight } of BASKET) {
-    const pos = positions.get(symbol) || { qty: 0 };
-    let price, closes;
-    try { ({ price, closes } = await yahoo(symbol)); } catch (e) { console.warn(symbol, e.message); continue; }
-    const value = pos.qty * price;
-    const entry = state.entries[symbol];
-    if (pos.qty > 0 && (brake || (entry && price < entry * (1 + STOP_LOSS)))) {
-      await order({ symbol, side: 'sell', qty: pos.qty.toFixed(6) });
-      delete state.entries[symbol]; save(); continue;
+  for (const [symbol, weight] of TARGETS) {
+    const shares = held.get(symbol) || 0;
+    let last;
+    let closes;
+    try {
+      ({ last, closes } = await quote(symbol));
+    } catch (error) {
+      console.warn(stamp(), symbol, error.message);
+      continue;
     }
-    const target = brake || !momentumOk(closes) ? 0 : equity * weight;
-    const delta = target - value;
-    if (Math.abs(delta) < equity * 0.008) continue;
-    if (delta > 0) {
-      await order({ symbol, side: 'buy', notional: delta.toFixed(2) });
-      if (!entry) state.entries[symbol] = price;
-    } else if (pos.qty > 0) {
-      const sellQty = Math.min(pos.qty, Math.abs(delta) / price);
-      if (sellQty > 0) await order({ symbol, side: 'sell', qty: sellQty.toFixed(6) });
-      if (target === 0) delete state.entries[symbol];
+    const entry = memory.entryPrice[symbol];
+    if (shares > 0) memory.peakPrice[symbol] = Math.max(memory.peakPrice[symbol] || 0, last);
+    const stopped = shares > 0 && entry && last < entry * POSITION_STOP;
+    const trailed = shares > 0 && memory.peakPrice[symbol] && last < memory.peakPrice[symbol] * TRAILING_EXIT;
+    if (shares > 0 && (braking || stopped || trailed)) {
+      await placeOrder({ symbol, side: 'sell', qty: shares.toFixed(6) });
+      delete memory.entryPrice[symbol];
+      delete memory.peakPrice[symbol];
+      persist();
+      continue;
     }
-    save();
+    const wanted = braking || !trendAllows(closes) ? 0 : equity * weight;
+    const gap = wanted - shares * last;
+    if (Math.abs(gap) < equity * DEADBAND) continue;
+    if (gap > 0) {
+      await placeOrder({ symbol, side: 'buy', notional: gap.toFixed(2) });
+      if (!entry) memory.entryPrice[symbol] = last;
+    } else if (shares > 0) {
+      const sellShares = Math.min(shares, Math.abs(gap) / last);
+      if (sellShares > 0) await placeOrder({ symbol, side: 'sell', qty: sellShares.toFixed(6) });
+      if (wanted === 0) delete memory.entryPrice[symbol];
+    }
+    persist();
   }
 }
 
-const pollSec = Math.max(60, Number(process.env.POLL_INTERVAL_SEC || 900));
-console.log('Haipi Steady Momentum starting, commit8', COMMIT8);
-while (true) {
-  try { await step(); } catch (e) { console.error(new Date().toISOString(), 'cycle error', e.message); }
+const pauseSeconds = Math.max(60, Number(process.env.POLL_INTERVAL_SEC || 900));
+console.log(stamp(), 'Haipi Steady Momentum awake, tag', TAG, 'poll', pauseSeconds + 's');
+for (;;) {
+  try {
+    await runCycle();
+  } catch (error) {
+    console.error(stamp(), 'cycle failed:', error.message);
+  }
   if (process.env.ONCE === '1') break;
-  await new Promise((r) => setTimeout(r, pollSec * 1000));
+  await new Promise((resolve) => setTimeout(resolve, pauseSeconds * 1000));
 }
